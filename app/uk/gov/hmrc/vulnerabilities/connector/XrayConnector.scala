@@ -86,7 +86,7 @@ class XrayConnector @Inject() (
             |       "name": "webstore-local"
             |     },
             |     {
-            |       "name": "slugs"
+            |       "name": "slugs-local"
             |     }
             |   ]
             | },
