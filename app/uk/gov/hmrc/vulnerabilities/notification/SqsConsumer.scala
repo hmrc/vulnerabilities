@@ -38,6 +38,7 @@ case class SqsConfig(keyPrefix: String, configuration: Configuration):
 abstract class SqsConsumer(
   name       : String
 , config     : SqsConfig
+, deduplicate: Boolean = true
 )
 (using
   actorSystem: ActorSystem,
@@ -80,16 +81,16 @@ abstract class SqsConsumer(
           List(current)
 
   def runQueue(): Future[Done] =
-    dedupe(
-      Source.repeat(
-        ReceiveMessageRequest.builder()
-          .queueUrl(config.queueUrl.toString)
-          .maxNumberOfMessages(config.maxNumberOfMessages)
-          .waitTimeSeconds(config.waitTimeSeconds)
-          .build()
-      ).mapAsync(parallelism = 1)(getMessages)
-       .mapConcat(xs => xs)
-    )
+    val messages = Source.repeat(
+      ReceiveMessageRequest.builder()
+        .queueUrl(config.queueUrl.toString)
+        .maxNumberOfMessages(config.maxNumberOfMessages)
+        .waitTimeSeconds(config.waitTimeSeconds)
+        .build()
+    ).mapAsync(parallelism = 1)(getMessages)
+     .mapConcat(xs => xs)
+
+    (if deduplicate then dedupe(messages) else messages)
     .mapAsync(parallelism = 1): message =>
       processMessage(message)
         .flatMap:

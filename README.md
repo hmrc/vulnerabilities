@@ -7,7 +7,7 @@ It only provides information for services deployed in the following environments
 
 ## V2 ingestion
 
-V2 is an isolated, transactional ingestion path. It is disabled by default and has no connected production trigger. The existing V1 schedulers and endpoints are unchanged.
+V2 is an isolated, transactional ingestion path. It is disabled by default. When enabled, the v2 consumer reads slug creation events from its own SQS queue. The existing V1 schedulers and endpoints are unchanged.
 
 ### Data model
 
@@ -45,31 +45,22 @@ Ingestion trigger
   -> clean up temporary Xray report
 ```
 
-The production trigger is not connected and Xray scanning currently occurs independently. `/v2/team` remains sample-backed; its behaviour is unchanged and is not evidence of Mongo ingestion or production policy.
+The separate v2 slug consumer starts only when both `aws.sqs.enabled` and `v2.ingestion.enabled` are true. With v2 ingestion disabled the v2 queue URL can be absent.
 
-### Current workflow placeholders
+### SLA calculation
 
-New service occurrences are initialised with:
+The v2 SLA policy applies the CVSS baseline and elevates urgency when KEV membership or EPSS above 0.1 coincides with known service exposure. Unscored findings without an applicable uplift are discretionary. Initial publication calculates priority and the SLA from Xray CVSS and stored exploit signals and exposure. A missing or conflicting stored exposure classification is treated as unknown. Successful slug scans look up current exposure after publication and reconcile affected occurrences. Enable `scheduler.epss.enabled` to refresh both exploit feeds and `scheduler.v2-sla.enabled` to refresh public routes and update time-based SLA status. Internet exposure combines public frontend routes and approved API Platform publications in production and external test. An unavailable source leaves the previous exposure classification in place.
 
-* State `actionable`
-* Priority `monitor`
-* SLA `deadline = None`, `breached = false`, `nearBreach = false`, with all optional status and clock fields unset
+CVSS, EPSS and KEV changes recalculate priority and SLA across affected services in the same transaction as the signal and workflow history updates. A priority increase clears a Risk Accepted decision and resumes its SLA. Other decisions and priority decreases preserve the workflow state and pause.
 
-Existing State, Priority and SLA survive rescans. A valid incoming CVSS score replaces the stored technical score, including when it decreases. A confirmed numeric CVSS increase reopens the current service occurrence by resetting State to `actionable`. Both the previous and new CVSS values must be present, and the new value must be greater; missing scores are never treated as zero. Equal scores, decreases, newly known scores and changes to other technical evidence do not reopen an occurrence. Empty successful scans do not resolve workflows.
-
-These are temporary placeholders, not remediation or SLA assessments. Priority calculation, SLA calculation and manual State-management endpoints belong to future tickets and this branch must not be used as production remediation policy.
+Occurrence decisions pause or resume the timer through the v2 workflow service. Recalculation can change the remaining balance during a pause. The workflow service writes changes and breaches to occurrence history. Enable the SLA refresh scheduler to expire no-fix decisions after seven days and detect breaches between data updates.
 
 ### Current limitations
 
-* `v2.ingestion.enabled` remains `false` by default.
-* Production JFrog coverage verification is not implemented.
-* Production imported-by/dependency evidence is outstanding.
-* Build and scheduled V2 ingestion triggers are unconnected.
-* Manual workflow update endpoints are not part of V2 yet.
-* Cross-service CVSS reassessment policy is not yet defined; reopening is limited to the service occurrence being processed.
-* Existing V1 schedulers and endpoints remain unchanged.
-
-The controlled WireMock tests use test fixtures and do not verify behaviour against live HMRC JFrog.
+* V2 uses the Xray report’s completion status, artefact count and exported row count to check scan coverage. It relies on that report-level signal for the requested artefact revision.
+* Imported-by evidence comes from the compile dependency graph. Ingestion fails if a finding has no matching parent in the graph.
+* Slug creation events trigger V2 scans. There is no scheduled V2 Xray rescan. The EPSS/KEV and SLA schedulers refresh enrichment and SLA status.
+* There is no V2 HTTP endpoint for updating an occurrence decision or manually pausing, resuming or resetting an SLA.
 
 ### Running tests
 

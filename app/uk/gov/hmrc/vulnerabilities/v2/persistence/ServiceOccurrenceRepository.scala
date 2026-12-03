@@ -17,6 +17,9 @@
 package uk.gov.hmrc.vulnerabilities.v2.persistence
 
 import javax.inject.{Inject, Singleton}
+import uk.gov.hmrc.vulnerabilities.v2.persistence.MongoTransactionHandler.Transaction
+import org.mongodb.scala.bson.BsonDocument
+import play.api.libs.json.{JsObject, Json}
 import org.mongodb.scala.model.{Filters, IndexModel, IndexOptions, Indexes}
 import uk.gov.hmrc.mongo.MongoComponent
 import uk.gov.hmrc.mongo.play.json.PlayMongoRepository
@@ -43,3 +46,34 @@ class ServiceOccurrenceRepository @Inject()(mongo: MongoComponent)(using Executi
 
   def findByVulnerabilityId(id: String): Future[Seq[ServiceOccurrenceRecord]] =
     collection.find(Filters.equal("vuln_id", id)).toFuture()
+
+  def findOccurrenceIds(vulnerabilityIds: Option[Seq[String]]): Future[Seq[String]] =
+    val filter = vulnerabilityIds.fold(Filters.empty())(ids => Filters.in("vuln_id", ids*))
+    collection.find(filter).map(_.occurrence_id).toFuture()
+
+  def findStoredInternetExposure(service: String): Future[Option[Boolean]] =
+    val filter = Filters.and(Filters.equal("service", service), Filters.in("internet_facing", true, false))
+    collection.distinct[java.lang.Boolean]("internet_facing", filter).toFuture().map:
+      case Seq(exposure) => Some(exposure.booleanValue())
+      case _             => None
+
+  def findByOccurrenceId(transaction: Transaction, id: String): Future[Option[ServiceOccurrenceRecord]] =
+    collection.find(transaction.session, Filters.equal("occurrence_id", id)).headOption()
+
+  def findByServiceAndVulnerabilityId(transaction: Transaction, service: String, vulnerabilityId: String): Future[Option[ServiceOccurrenceRecord]] =
+    val filter = Filters.and(Filters.equal("service", service), Filters.equal("vuln_id", vulnerabilityId))
+    collection.find(transaction.session, filter).headOption()
+
+  def findByVulnerabilityId(transaction: Transaction, id: String): Future[Seq[ServiceOccurrenceRecord]] =
+    collection.find(transaction.session, Filters.equal("vuln_id", id)).toFuture()
+
+  def insert(transaction: Transaction, record: ServiceOccurrenceRecord): Future[Unit] =
+    collection.insertOne(transaction.session, record).toFuture().map(_ => ())
+
+  def update(transaction: Transaction, before: ServiceOccurrenceRecord, after: ServiceOccurrenceRecord): Future[Unit] =
+    val original = ServiceOccurrenceRecord.mongoFormat.writes(before)
+    val updated = ServiceOccurrenceRecord.mongoFormat.writes(after)
+    val changed = JsObject(updated.fields.filter((key, value) => !original.value.get(key).contains(value)))
+    val cleared = JsObject((original.keys -- updated.keys).toSeq.map(_ -> Json.toJson("")))
+    val update = BsonDocument(Json.stringify(Json.obj("$set" -> changed, "$unset" -> cleared)))
+    collection.updateOne(transaction.session, Filters.equal("occurrence_id", before.occurrence_id), update).toFuture().map(_ => ())

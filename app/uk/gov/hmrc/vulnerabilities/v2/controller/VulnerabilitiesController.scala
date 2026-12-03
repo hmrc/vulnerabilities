@@ -18,7 +18,6 @@ package uk.gov.hmrc.vulnerabilities.v2.controller
 
 import play.api.mvc.{Action, AnyContent, ControllerComponents}
 import uk.gov.hmrc.play.bootstrap.backend.controller.BackendController
-import uk.gov.hmrc.play.http.HeaderCarrierConverter
 import javax.inject.{Inject, Singleton}
 import scala.concurrent.ExecutionContext
 import uk.gov.hmrc.vulnerabilities.v2.service.{DeploymentOccurrencesService, TeamVulnerabilityService, VulnerabilityDetailsService, VulnerabilityGuidanceService}
@@ -51,11 +50,11 @@ class VulnerabilitiesController @Inject(
         case None         => NotFound
 
   def getVulnerability(vulnerabilityId: String, includeOccurrenceSummary: Boolean, includeOccurrenceDetails: Boolean): Action[AnyContent] =
-    Action.async: request =>
-      given uk.gov.hmrc.http.HeaderCarrier = HeaderCarrierConverter.fromRequest(request)
-      vulnerabilityDetails.get(vulnerabilityId, includeOccurrenceSummary, includeOccurrenceDetails).map:
-        case Some(details) => Ok(Json.toJson(details)(VulnerabilityDetails.writes))
-        case None          => NotFound
+    Action.async:
+      implicit request =>
+        vulnerabilityDetails.get(vulnerabilityId, includeOccurrenceSummary, includeOccurrenceDetails).map:
+          case Some(details) => Ok(Json.toJson(details)(VulnerabilityDetails.writes))
+          case None          => NotFound
 
   def updateGuidance(vulnerabilityId: String): Action[JsValue] =
     Action.async(parse.json) { request =>
