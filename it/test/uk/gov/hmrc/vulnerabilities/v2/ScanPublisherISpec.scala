@@ -20,7 +20,8 @@ import java.time.{Clock, Instant, ZoneOffset}
 import java.util.UUID
 import org.mongodb.scala.{ObservableFuture, SingleObservableFuture}
 import org.mongodb.scala.bson.BsonDocument
-import org.mongodb.scala.model.{Filters, Updates}
+import org.mongodb.scala.bson.conversions.Bson
+import org.mongodb.scala.model.{Filters, IndexOptions, Indexes, Updates}
 import org.scalatest.{BeforeAndAfterAll, BeforeAndAfterEach, EitherValues, OptionValues}
 import org.scalatest.concurrent.{IntegrationPatience, ScalaFutures}
 import org.scalatest.matchers.should.Matchers
@@ -79,11 +80,12 @@ class ScanPublisherISpec
     Seq("https://example.invalid/one"), Seq(source))
 
   private def publisher(
-    synthetic: Boolean = true, maxFindings: Int = 60, maxObservations: Int = 200,
+    policyAvailable: Boolean = true, maxFindings: Int = 60, maxObservations: Int = 200,
     clock: Clock = fixedClock, scanRepository: ScanRecordRepository = scans
   ): ScanPublisher =
-    ScanPublisher(details, evidence, workflows, scanRepository, attempts, vulnerabilityHistory, occurrenceHistory, clock,
-      if synthetic then TemporaryInitialWorkflowPolicy() else UnavailableInitialWorkflowPolicy(),
+    ScanPublisher(details, evidence, workflows, scanRepository, attempts, vulnerabilityHistory, occurrenceHistory,
+      app.injector.instanceOf[MongoTransactionHandler], app.injector.instanceOf[SlaReconciliationService], clock,
+      if policyAvailable then CalculatedInitialWorkflowPolicy() else UnavailableInitialWorkflowPolicy(),
       Configuration("v2.write.max-findings" -> maxFindings, "v2.write.max-observations" -> maxObservations))
 
   private def request(
@@ -107,7 +109,7 @@ class ScanPublisherISpec
     DeploymentRecords(scan, foundEvidence, details.findByIds(ids, 120).futureValue,
       workflows.findByIds(c.serviceName.asString, ids, 120).futureValue)
 
-  private def raw(collection: String, filter: org.mongodb.scala.bson.conversions.Bson = Filters.empty()): BsonDocument =
+  private def raw(collection: String, filter: Bson = Filters.empty()): BsonDocument =
     mongo.database.getCollection[BsonDocument](collection).find(filter).headOption().futureValue.value
 
   private def count(collection: String): Long =
@@ -146,19 +148,19 @@ class ScanPublisherISpec
         Updates.set("digest", HistoricalPublicationV1.fingerprint(input)), Updates.unset("fingerprint_version")))
         .toFuture().futureValue
       attempts.collection.find().headOption().futureValue.value.fingerprint_version shouldBe None
-      publisher(synthetic = false).publish(input).futureValue.value shouldBe receipt
+      publisher(policyAvailable = false).publish(input).futureValue.value shouldBe receipt
       val changed = input.copy(findings = input.findings.copy(findings = Seq(finding.copy(summary = "Different"))))
-      publisher(synthetic = false).publish(changed).futureValue.left.value shouldBe RunIdentityConflict(input.runId)
+      publisher(policyAvailable = false).publish(changed).futureValue.left.value shouldBe RunIdentityConflict(input.runId)
       current().workflows.head shouldBe workflow
       raw("occurrence_history_v2") shouldBe history
       count("occurrence_history_v2") shouldBe 1
       raw("scan_attempts_v2").containsKey("fingerprint_version") shouldBe false
       val existingOnly = request(rows = Seq.empty).copy(workflowInitialisation = WorkflowInitialisation.ExistingOnly)
-      val emptyReceipt = publish(existingOnly, publisher(synthetic = false))
+      val emptyReceipt = publish(existingOnly, publisher(policyAvailable = false))
       attempts.collection.updateOne(Filters.equal("run_id", existingOnly.runId), Updates.combine(
         Updates.set("digest", HistoricalPublicationV1.fingerprint(existingOnly)), Updates.unset("fingerprint_version")))
         .toFuture().futureValue
-      publisher(synthetic = false).publish(existingOnly).futureValue.value shouldBe emptyReceipt
+      publisher(policyAvailable = false).publish(existingOnly).futureValue.value shouldBe emptyReceipt
       count("occurrence_history_v2") shouldBe 1
 
     "store a versioned digest for new receipts and reject unsupported future formats" in:
@@ -167,14 +169,14 @@ class ScanPublisherISpec
       val record = attempts.collection.find().headOption().futureValue.value
       record.fingerprint_version shouldBe Some(2)
       record.digest shouldBe Some(ScanPublicationFingerprint.current(input))
-      publisher(synthetic = false).publish(input).futureValue.value shouldBe receipt
+      publisher(policyAvailable = false).publish(input).futureValue.value shouldBe receipt
       attempts.collection.updateOne(Filters.equal("run_id", input.runId), Updates.set("fingerprint_version", 99)).toFuture().futureValue
       publisher().publish(input).futureValue.left.value shouldBe UnsupportedFingerprintVersion(99)
 
     "avoid policy evaluation for existing workflows even when caller permits policy use" in:
       publish(request())
       val original = current().workflows.head
-      publish(request(), publisher(synthetic = false))
+      publish(request(), publisher(policyAvailable = false))
       current().workflows.head shouldBe original
       count("occurrence_history_v2") shouldBe 1
 
@@ -192,12 +194,12 @@ class ScanPublisherISpec
       result.scan.source_report_generated shouldBe Some(sourceTime)
       result.evidence.head.component_version shouldBe Some("2.4.0")
       result.evidence.head.imported_by.head.version shouldBe "3.0"
-      result.evidence.head.imported_by.head.scope shouldBe Some("compile")
+      result.evidence.head.imported_by.head.scope shouldBe "compile"
       result.evidence.head.scanner_observation.value.sources shouldBe Seq(source)
       result.vulnerabilities.head.fixed_version shouldBe Seq("2.4.1")
       result.vulnerabilities.head.published_date shouldBe sourceTime
       result.workflows.head.first_detected shouldBe now
-      result.workflows.head.synthetic_initialisation shouldBe Some(true)
+      result.workflows.head.synthetic_initialisation shouldBe Some(false)
       raw("scan_records_v2").get("scan_date").isDateTime shouldBe true
       raw("vulnerability_occurrences_v2").getDocument("scanner_observation")
         .getArray("sources").get(0).asDocument().get("published").isDateTime shouldBe true
@@ -228,7 +230,7 @@ class ScanPublisherISpec
     "replay a committed receipt even if workflow policy is subsequently unavailable" in:
       val input = request()
       val receipt = publish(input)
-      publisher(synthetic = false).publish(input).futureValue.value shouldBe receipt
+      publisher(policyAvailable = false).publish(input).futureValue.value shouldBe receipt
 
     "record BSON-millisecond server time so a real nanosecond clock cannot change retry receipts" in:
       val input = request()
@@ -263,15 +265,93 @@ class ScanPublisherISpec
       count("service_occurrences_v2") shouldBe 1
       count("occurrence_history_v2") shouldBe 1
 
-    "reopen a non-actionable workflow only when CVSS increases" in:
+    "reopen risk-accepted occurrences across services when CVSS increases their priority" in:
       publish(request())
-      workflows.collection.updateOne(Filters.equal("vuln_id", id),
-        Updates.combine(Updates.set("state", "riskAccepted"), Updates.set("priority", "monitor")))
+      val other = context.copy(serviceName = ServiceName("other-service"))
+      val exempt = context.copy(serviceName = ServiceName("exempt-service"))
+      publish(request(c = other))
+      publish(request(c = exempt))
+      workflows.collection.updateMany(Filters.equal("vuln_id", id), Updates.combine(
+        Updates.set("state", "riskAccepted"), Updates.set("justification", "Accepted risk"),
+        Updates.set("sla.pausedAt", java.util.Date.from(now)), Updates.set("sla.status", "paused")))
         .toFuture().futureValue
+      workflows.collection.updateOne(Filters.equal("service", "exempt-service"), Updates.set("state", "notApplicable"))
+        .toFuture().futureValue
+
       publish(request(rows = Seq(finding.copy(cvss = Some(9.5)))))
+
+      Seq(context, other).foreach: affected =>
+        val updated = current(affected).workflows.head
+        updated.priority shouldBe Priority.Immediate
+        updated.state shouldBe OccurrenceState.actionable
+        updated.justification shouldBe None
+        updated.sla.pausedAt shouldBe None
+      val unchangedDecision = current(exempt).workflows.head
+      unchangedDecision.priority shouldBe Priority.Immediate
+      unchangedDecision.state shouldBe OccurrenceState.notApplicable
+      unchangedDecision.sla.pausedAt shouldBe Some(now)
+      occurrenceHistory.collection.countDocuments(Filters.equal("event_type", "occurrence_reopened"))
+        .toFuture().futureValue shouldBe 2L
+
+    "roll back the CVSS score and all workflows if reopening history cannot be written" in:
+      val other = context.copy(serviceName = ServiceName("other-service"))
+      publish(request())
+      publish(request(c = other))
+      workflows.collection.updateMany(Filters.equal("vuln_id", id), Updates.set("state", "riskAccepted"))
+        .toFuture().futureValue
+      val reopened = Filters.equal("event_type", "occurrence_reopened")
+      val historyIndex = occurrenceHistory.collection.createIndex(Indexes.ascending("event_type"),
+        IndexOptions().name("test_one_reopening").unique(true).partialFilterExpression(reopened)).toFuture().futureValue
+      val before = Seq(context, other).map(affected => current(affected).workflows.head)
+      val input = request(rows = Seq(finding.copy(cvss = Some(9.5))))
+      admit(input)
+
+      try
+        publisher().publish(input).futureValue.left.value shouldBe a[StorageFailure]
+        current().vulnerabilities.head.cvss_score shouldBe Some(8.1)
+        Seq(context, other).map(affected => current(affected).workflows.head) shouldBe before
+        occurrenceHistory.collection.countDocuments(reopened).toFuture().futureValue shouldBe 0L
+      finally occurrenceHistory.collection.dropIndex(historyIndex).toFuture().futureValue
+
+      publisher().publish(input).futureValue.isRight shouldBe true
+      occurrenceHistory.collection.countDocuments(reopened).toFuture().futureValue shouldBe 2L
+
+    "reopen only risk acceptances whose priority increases on an exploit feed refresh" in:
+      val other = context.copy(serviceName = ServiceName("other-service"))
+      val unclassified = context.copy(serviceName = ServiceName("unknown-exposure"))
+      val activePublisher = publisher(clock = Clock.systemUTC())
+      Seq(context, other, unclassified).foreach: affected =>
+        publish(request(c = affected, rows = Seq(finding.copy(cvss = Some(5.0)))), activePublisher)
+
+      workflows.collection.updateOne(Filters.equal("service", context.serviceName.asString),
+        Updates.set("internet_facing", true)).toFuture().futureValue
+      workflows.collection.updateOne(Filters.equal("service", other.serviceName.asString),
+        Updates.set("internet_facing", false)).toFuture().futureValue
+      val reconciliation = app.injector.instanceOf[SlaReconciliationService]
+      Seq(context, other, unclassified).foreach: affected =>
+        reconciliation.recordDecision(affected.serviceName.asString, id, OccurrenceState.riskAccepted,
+          "Accepted risk", HistoryActor("user", "test"), "Test decision", Seq.empty).futureValue shouldBe true
+
+      reconciliation.refreshExploitSignals(Some(Map(id -> 0.2)), Some(Set.empty)).futureValue
+      current().workflows.head.priority shouldBe Priority.Immediate
+      current(other).workflows.head.priority shouldBe Priority.Expedite
+      Seq(context, other).foreach: affected =>
+        current(affected).workflows.head.state shouldBe OccurrenceState.actionable
+        current(affected).workflows.head.sla.pausedAt shouldBe None
+      current(unclassified).workflows.head.state shouldBe OccurrenceState.riskAccepted
+      current(unclassified).workflows.head.sla.pausedAt should not be empty
+
+      reconciliation.recordDecision(context.serviceName.asString, id, OccurrenceState.riskAccepted,
+        "Accepted risk", HistoryActor("user", "test"), "Test decision", Seq.empty).futureValue shouldBe true
+      reconciliation.refreshExploitSignals(Some(Map.empty), Some(Set.empty)).futureValue
+      current().workflows.head.priority shouldBe Priority.Schedule
+      current().workflows.head.state shouldBe OccurrenceState.riskAccepted
+      current().workflows.head.sla.pausedAt should not be empty
+
+      reconciliation.refreshExploitSignals(None, Some(Set(id))).futureValue
+      current().workflows.head.priority shouldBe Priority.Immediate
       current().workflows.head.state shouldBe OccurrenceState.actionable
-      count("occurrence_history_v2") shouldBe 2
-      occurrenceHistory.collection.find(Filters.equal("event_type", "occurrence_reopened")).headOption().futureValue should not be empty
+      current().workflows.head.sla.pausedAt shouldBe None
 
     "update scanner fields while preserving guidance, enrichment and unknown workflow/evidence fields" in:
       publish(request())
@@ -303,7 +383,8 @@ class ScanPublisherISpec
       result.vulnerabilities.head.epss shouldBe Some(0.72)
       result.vulnerabilities.head.kev shouldBe Some(true)
       result.vulnerabilities.head.references shouldBe Some(Seq("https://example.invalid/one", "https://example.invalid/two"))
-      result.workflows.head shouldBe initial
+      result.workflows.head.occurrence_id shouldBe initial.occurrence_id
+      result.workflows.head.priority shouldBe Priority.Immediate
       val guidanceHistory = raw("vulnerabilities_v2").getArray("guidance")
       val latestGuidance =
         guidanceHistory.getValues.get(guidanceHistory.size - 1).asDocument()
@@ -322,7 +403,7 @@ class ScanPublisherISpec
       current().evidence.head.scanner_observation.value.cvss shouldBe None
       count("vulnerability_history_v2") shouldBe 1
 
-    "store the current CVSS score while reopening against the latest committed score" in:
+    "retain risk acceptance when a CVSS change keeps or lowers priority" in:
       publish(request())
       workflows.collection.updateOne(Filters.equal("vuln_id", id), Updates.set("state", "riskAccepted"))
         .toFuture().futureValue
@@ -331,11 +412,11 @@ class ScanPublisherISpec
       current().workflows.head.state shouldBe OccurrenceState.riskAccepted
       publish(request(rows = Seq(finding.copy(cvss = Some(8.0)))))
       current().vulnerabilities.head.cvss_score shouldBe Some(8.0)
-      current().workflows.head.state shouldBe OccurrenceState.actionable
-      val reopened = occurrenceHistory.collection
-        .find(Filters.equal("event_type", "occurrence_reopened")).headOption().futureValue.value
-      (reopened.changes \ "previousCvss").as[Double] shouldBe 7.0
-      (reopened.changes \ "newCvss").as[Double] shouldBe 8.0
+      current().workflows.head.state shouldBe OccurrenceState.riskAccepted
+      publish(request(rows = Seq(finding.copy(cvss = Some(5.0)))))
+      current().workflows.head.priority shouldBe Priority.Schedule
+      current().workflows.head.state shouldBe OccurrenceState.riskAccepted
+      current().workflows.head.sla.pausedAt should not be empty
 
     "retain an unknown CVSS as absent rather than zero" in:
       publish(request(rows = Seq(finding.copy(cvss = None))))
@@ -441,28 +522,47 @@ class ScanPublisherISpec
 
     "publish a verified empty first scan without workflow initialisation or invented policy" in:
       val input = request(rows = Seq.empty).copy(workflowInitialisation = WorkflowInitialisation.ExistingOnly)
-      publish(input, publisher(synthetic = false))
+      publish(input, publisher(policyAvailable = false))
       current().evidence shouldBe empty
       count("service_occurrences_v2") shouldBe 0
 
-    "use the temporary policy by default while retaining explicit fail-closed policy injection" in:
+    "calculate the initial SLA by default while retaining explicit fail-closed policy injection" in:
       val input = request()
       admit(input)
       val default = app.injector.instanceOf[ScanPublisher].publish(input).futureValue.value
-      current().workflows.head.priority shouldBe Priority.monitor
-      current().workflows.head.sla shouldBe DeploymentSla(None, breached = false, nearBreach = false)
+      val created = current().workflows.head
+      created.priority shouldBe Priority.Expedite
+      created.sla.deadline shouldBe Some(created.first_detected.plusSeconds(30L * 86400))
+      created.sla.clockStartedAt shouldBe Some(created.first_detected)
       default.evidenceChanges.added shouldBe Seq(id)
       val unavailable = request(rows = Seq(finding.copy(vulnerabilityId = "CVE-2026-0002")))
       admit(unavailable)
-      publisher(synthetic = false).publish(unavailable).futureValue.left.value shouldBe
+      publisher(policyAvailable = false).publish(unavailable).futureValue.left.value shouldBe
         WorkflowPolicyUnavailable("CVE-2026-0002")
       count("vulnerabilities_v2") shouldBe 1
+
+    "use stored exploit signals and exposure for the first write of an occurrence" in:
+      val other = context.copy(serviceName = ServiceName("other-service"))
+      publish(request(c = other))
+      details.collection.updateOne(Filters.equal("vuln_id", id), Updates.set("epss", 0.2))
+        .toFuture().futureValue
+      publish(request(rows = Seq(finding.copy(vulnerabilityId = "CVE-2026-0002"))))
+      workflows.collection.updateOne(Filters.equal("service", context.serviceName.asString), Updates.set("internet_facing", true))
+        .toFuture().futureValue
+
+      publish(request())
+
+      val created = workflows.findByIds(context.serviceName.asString, Seq(id), 1).futureValue.head
+      created.priority shouldBe Priority.Immediate
+      created.internet_facing shouldBe Some(true)
+      created.sla.deadline shouldBe Some(now.plusSeconds(14L * 86400))
+      created.synthetic_initialisation shouldBe Some(false)
 
     "preserve existing workflows without requiring any initial policy" in:
       publish(request())
       val input = request(c = context.copy(appVersion = Version("2.0.0")))
         .copy(workflowInitialisation = WorkflowInitialisation.ExistingOnly)
-      publish(input, publisher(synthetic = false))
+      publish(input, publisher(policyAvailable = false))
       current(input.findings.context).workflows.head.occurrence_id shouldBe current().workflows.head.occurrence_id
 
     "require explicitly supplied imported-by for new evidence and preserve it on later omitted input" in:

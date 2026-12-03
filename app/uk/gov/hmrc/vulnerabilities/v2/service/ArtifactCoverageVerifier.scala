@@ -20,11 +20,15 @@ import javax.inject.Singleton
 import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.*
 
 trait ArtifactCoverageVerifier:
+  def requiresArtifactStatus: Boolean = true
   def verify(input: ArtifactCoverageInput): Either[IngestionFailure, ScanCompletion]
 
 @Singleton
 class JfrogArtifactCoverageVerifier extends ArtifactCoverageVerifier:
-  // TODO(BDOG-3994): Confirm production artefact/report coverage correlation before relaxing this rejection.
+  override val requiresArtifactStatus: Boolean = false
+
   override def verify(input: ArtifactCoverageInput): Either[IngestionFailure, ScanCompletion] =
-    Left(IngestionFailure.CoverageUnverified(
-      "HMRC artefact revision, freshness and completed-report correlation contract is unverified"))
+    val status = input.reportStatus
+    if status.status == "completed" && status.totalArtefacts > 0 && status.numberOfRows == input.report.rows.size then
+      Right(ScanCompletion(reportSucceeded = true, artefactCoverageVerified = true))
+    else Left(IngestionFailure.CoverageRejected("Xray report did not cover an artefact or its row count was inconsistent"))

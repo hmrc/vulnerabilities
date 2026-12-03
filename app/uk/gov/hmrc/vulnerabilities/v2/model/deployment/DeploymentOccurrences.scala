@@ -19,12 +19,20 @@ package uk.gov.hmrc.vulnerabilities.v2.model.deployment
 import java.time.Instant
 import play.api.libs.functional.syntax.*
 import play.api.libs.json.*
+import scala.util.Try
 
-enum Priority:
-  case immediate, expedite, schedule, monitor
+enum Priority(val value: String, val slaDays: Option[Int]):
+  case Immediate extends Priority("immediate", Some(14))
+  case Expedite  extends Priority("expedite" , Some(30))
+  case Schedule  extends Priority("schedule" , Some(90))
+  case Monitor   extends Priority("monitor"  , None    )
 
 object Priority:
-  given Format[Priority] = stringEnum(Priority.valueOf)
+  val format: Format[Priority] = Format(
+    Reads.StringReads.flatMap: value =>
+      Priority.values.find(_.value == value).fold(Reads[Priority](_ => JsError("Unknown priority")))(Reads.pure),
+    Writes(priority => JsString(priority.value))
+  )
 
 enum OccurrenceState:
   case actionable, notApplicable, noFixAvailable, riskAccepted, resolved
@@ -34,7 +42,7 @@ object OccurrenceState:
 
 private def stringEnum[A](parse: String => A): Format[A] = Format(
   Reads.StringReads.flatMap(s =>
-    scala.util.Try(parse(s)).fold(_ => Reads(_ => JsError("Unknown enum value")), Reads.pure)
+    Try(parse(s)).fold(_ => Reads(_ => JsError("Unknown enum value")), Reads.pure)
   ),
   Writes(a => JsString(a.toString))
 )
@@ -43,7 +51,7 @@ case class ImportedBy(
   group   : String,
   artefact: String,
   version : String,
-  scope   : Option[String] = None
+  scope   : String
 )
 
 object ImportedBy:
@@ -51,7 +59,7 @@ object ImportedBy:
     ( (__ \ "group"   ).format[String]
     ~ (__ \ "artefact").format[String]
     ~ (__ \ "version" ).format[String]
-    ~ (__ \ "scope"   ).formatNullable[String]
+    ~ (__ \ "scope"   ).format[String]
     )(ImportedBy.apply, Tuple.fromProductTyped)
 
 case class DeploymentSla(
@@ -60,7 +68,9 @@ case class DeploymentSla(
   nearBreach: Boolean,
   status: Option[String] = None,
   clockStartedAt: Option[Instant] = None,
-  breachedAt: Option[Instant] = None
+  breachedAt: Option[Instant] = None,
+  pausedAt: Option[Instant] = None,
+  pausedMillis: Long = 0L
 )
 object DeploymentSla:
   val apiWrites: OWrites[DeploymentSla] =
@@ -70,7 +80,7 @@ object DeploymentSla:
     ~ (__ \ "status"        ).writeNullable[String]
     ~ (__ \ "clockStartedAt").writeNullable[Instant]
     ~ (__ \ "breachedAt"    ).writeNullable[Instant]
-    )((d: DeploymentSla) => Tuple.fromProductTyped(d))
+    )((d: DeploymentSla) => (d.deadline, d.breached, d.nearBreach, d.status, d.clockStartedAt, d.breachedAt))
 
 case class DeploymentOccurrence(
   occurrenceId: String,
@@ -101,7 +111,7 @@ object DeploymentOccurrence:
     ~ (__ \ "vulnerabilityId" ).write[String]
     ~ (__ \ "component"       ).write[String]
     ~ (__ \ "fixedVersions"   ).write[Seq[String]]
-    ~ (__ \ "priority"        ).write[Priority]
+    ~ (__ \ "priority"        ).write[Priority](Priority.format)
     ~ (__ \ "state"           ).write[OccurrenceState]
     ~ (__ \ "sla"             ).write[DeploymentSla](DeploymentSla.apiWrites)
     ~ (__ \ "summary"         ).write[String]

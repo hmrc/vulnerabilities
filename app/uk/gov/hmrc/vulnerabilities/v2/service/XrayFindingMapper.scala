@@ -45,7 +45,11 @@ object XrayFindingMapper:
     val number = index + 1
     val component = parseComponent(row, number)
     val cveErrors = validateCves(row, number)
-    val errors = component.left.toOption.toSeq ++ cveErrors
+    val advisoryScoreErrors =
+      if row.cves.exists(_.cveId.exists(cveIdPattern.matches)) then Seq.empty
+      else row.cvss3MaxScore.toSeq.collect:
+        case score if !score.isFinite || score < 0 || score > 10 => InvalidCvss(number, row.issueId, None, score)
+    val errors = component.left.toOption.toSeq ++ cveErrors ++ advisoryScoreErrors
     val findings = component.toOption.toSeq.flatMap(parsed => buildFindings(row, number, parsed))
     (errors, findings)
 
@@ -53,9 +57,10 @@ object XrayFindingMapper:
     row: XrayReport.Vulnerability,
     number: Int
   ): Seq[XrayFindingMappingError] =
-    if row.cves.isEmpty then Seq(UnsupportedCve(number, row.issueId, None, None))
+    if row.cves.forall(cve => cve.cveId.forall(_.isBlank)) && row.issueId.isBlank then
+      Seq(UnsupportedCve(number, row.issueId, None, None))
     else row.cves.zipWithIndex.flatMap: (cve, cveIndex) =>
-      val idErrors = Option.when(!cve.cveId.exists(id => cveIdPattern.matches(id)))(
+      val idErrors = Option.when(cve.cveId.exists(id => !cveIdPattern.matches(id) && id != row.issueId))(
         UnsupportedCve(number, row.issueId, Some(cveIndex + 1), cve.cveId)
       ).toSeq
       val scoreErrors = cve.cveV3Score.toSeq.collect:
@@ -68,18 +73,19 @@ object XrayFindingMapper:
     number: Int,
     component: MavenComponent
   ): Seq[(Int, ScannerFinding)] =
-    row.cves.flatMap: cve =>
-      cve.cveId.filter(id => cveIdPattern.matches(id)).map: id =>
+    val identified = row.cves.flatMap(cve => cve.cveId.filter(cveIdPattern.matches).map(id => (id, cve.cveV3Score, cve.cveV3Vector)))
+    val findings = if identified.nonEmpty || row.issueId.isBlank then identified else Seq((row.issueId, row.cvss3MaxScore, None))
+    findings.map: (id, score, vector) =>
         number -> ScannerFinding(
           vulnerabilityId = id,
           summary = row.summary,
-          cvss = cve.cveV3Score,
+          cvss = score,
           component = component,
           fixedVersions = row.fixedVersions,
           references = row.references,
           sources = Seq(XrayFindingSource(
             issueId = row.issueId,
-            cvssVector = cve.cveV3Vector,
+            cvssVector = vector,
             rowMaxCvss = row.cvss3MaxScore,
             severity = row.severity,
             severitySource = row.severitySource,
@@ -112,14 +118,13 @@ object XrayFindingMapper:
   private def mergeFindings(
     grouped: Seq[(String, Seq[(Int, ScannerFinding)])]
   ): Seq[ScannerFinding] =
-    grouped.map: (_, entries) =>
+    grouped.flatMap: (_, entries) =>
       entries.groupBy(_._2.observationKey).toSeq.sortBy(_._1).map: (_, duplicates) =>
         val all = duplicates.map(_._2)
         all.head.copy(
           references = all.flatMap(_.references).distinct,
           sources = all.flatMap(_.sources).distinct
         )
-    .flatten
 
   private def parseComponent(
     row: XrayReport.Vulnerability,

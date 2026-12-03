@@ -18,12 +18,13 @@ package uk.gov.hmrc.vulnerabilities.v2.support
 
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.Future
+import uk.gov.hmrc.http.HeaderCarrier
 import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.*
 import uk.gov.hmrc.vulnerabilities.v2.service.*
 
 class FixtureDependencyEvidenceService extends DependencyEvidenceService:
   var values: Map[String, Seq[ImportedDependency]] = Map("CVE-2026-0001" -> Seq.empty)
-  override def importedBy(findings: ScannerFindings): Future[Either[IngestionFailure, Map[String, Seq[ImportedDependency]]]] =
+  override def importedBy(findings: ScannerFindings)(using HeaderCarrier): Future[Either[IngestionFailure, Map[String, Seq[ImportedDependency]]]] =
     def valueFor(finding: ScannerFinding): Option[Seq[ImportedDependency]] =
       values.get(finding.observationKey).orElse(
         values.collectFirst { case (key, value) if key.startsWith(s"${finding.vulnerabilityId}|") => value }
@@ -53,8 +54,8 @@ class ControlledArtifactCoverageVerifier extends ArtifactCoverageVerifier:
       input.reportStatus.status == "completed" && proof.scannedArtefacts == 1 &&
       input.reportStatus.totalArtefacts == proof.scannedArtefacts &&
       input.reportStatus.numberOfRows == proof.rawRows && input.report.rows.size == proof.rawRows &&
-      input.artifactStatus.overall.status == "DONE" &&
-      input.artifactStatus.details.flatMap(_.sca).exists(_.status == "DONE") &&
+      input.artifactStatus.exists(status => status.overall.status == "DONE" &&
+        status.details.flatMap(_.sca).exists(_.status == "DONE")) &&
       input.report.rows.forall(row =>
         row.path == proof.artefact && row.impactedArtefact == proof.artefact.split("/").last)
     if matches then Right(ScanCompletion(true, true))

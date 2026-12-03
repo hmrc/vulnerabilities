@@ -24,18 +24,18 @@ import uk.gov.hmrc.mongo.TimestampSupport
 import uk.gov.hmrc.mongo.lock.{MongoLockRepository, ScheduledLockService}
 import uk.gov.hmrc.vulnerabilities.service.ExploitInfoService
 
-import java.time.{Clock, LocalDate, LocalDateTime, LocalTime, ZoneOffset}
+import java.time.{Clock, Duration, LocalDate, LocalDateTime, LocalTime, ZoneOffset}
 import javax.inject.{Inject, Singleton}
 import scala.concurrent.ExecutionContext
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{FiniteDuration, MILLISECONDS}
 
 @Singleton
 class EpssKevUpdateScheduler @Inject()(
-  configuration    : Configuration,
-  exploitInfoService: ExploitInfoService,
+  configuration       : Configuration,
   mongoLockRepository : MongoLockRepository,
   timestampSupport    : TimestampSupport,
-  clock            : Clock
+  clock               : Clock,
+  exploitInfoService  : ExploitInfoService
 )(using
   ActorSystem,
   ApplicationLifecycle,
@@ -50,18 +50,15 @@ class EpssKevUpdateScheduler @Inject()(
   private given HeaderCarrier = HeaderCarrier()
 
   logger.info("Starting EPSS score scheduler")
-  private val schedulerConfigs =
-    SchedulerConfig(configuration, "scheduler.timeline")
-
   private val lock: ScheduledLockService =
     ScheduledLockService(
       lockRepository = mongoLockRepository,
-      lockId = "vuln-timeline-update-lock",
+      lockId = "v2-vulnerability-exploit-refresh-lock",
       timestampSupport = timestampSupport,
-      schedulerInterval = schedulerConfigs.interval
+      schedulerInterval = schedulerConfig.interval
       )
 
-  scheduleWithLock("EPSS score refresh", schedulerConfig, lock): 
+  scheduleWithLock("EPSS score refresh", schedulerConfig, lock):
     exploitInfoService.refreshExploitInfo()
 
 object EpssKevUpdateScheduler:
@@ -75,4 +72,4 @@ object EpssKevUpdateScheduler:
       if todayAtRunTime.isAfter(now) then todayAtRunTime
       else todayAtRunTime.plusDays(1)
 
-    FiniteDuration(java.time.Duration.between(now, nextRun).toMillis, scala.concurrent.duration.MILLISECONDS)
+    FiniteDuration(Duration.between(now, nextRun).toMillis, MILLISECONDS)

@@ -85,9 +85,9 @@ class DeploymentOccurrencesControllerISpec
     details.collection.insertOne(VulnerabilityRecord(id, "Example dependency vulnerability",
       "gav://uk.gov.hmrc:example-lib", Seq("2.4.1"), Some(8.1), Some(0.14), Some(true), scanned)).toFuture().futureValue
     evidence.collection.insertOne(SlugOccurrenceRecord(id, s, v,
-      Seq(ImportedBy("uk.gov.hmrc", "bootstrap-play", "10.1.0")), Some("2.4.0"))).toFuture().futureValue
+      Seq(ImportedBy("uk.gov.hmrc", "bootstrap-play", "10.1.0", "compile")), Some("2.4.0"))).toFuture().futureValue
     workflow.collection.insertOne(ServiceOccurrenceRecord(id, s, storedId, scanned,
-      Priority.immediate, OccurrenceState.actionable,
+      Priority.Immediate, OccurrenceState.actionable,
       DeploymentSla(Some(deadline), true, true, Some("running"),
         Some(Instant.parse("2026-09-01T10:00:00Z")), Some(deadline)))).toFuture().futureValue
 
@@ -124,7 +124,9 @@ class DeploymentOccurrencesControllerISpec
       (row \ "cvss").as[Double] shouldBe 8.1
       (row \ "epss").as[Double] shouldBe 0.14
       (row \ "kev").as[Boolean] shouldBe true
-      (row \ "importedBy").as[Seq[ImportedBy]](Reads.seq(ImportedBy.format)) shouldBe Seq(ImportedBy("uk.gov.hmrc", "bootstrap-play", "10.1.0"))
+      (row \ "importedBy").as[Seq[JsObject]] shouldBe Seq(
+        Json.obj("group" -> "uk.gov.hmrc", "artefact" -> "bootstrap-play", "version" -> "10.1.0")
+      )
       (row \ "priority").as[String] shouldBe "immediate"
       (row \ "state").as[String] shouldBe "actionable"
       (row \ "sla" \ "deadline").as[Instant] shouldBe deadline

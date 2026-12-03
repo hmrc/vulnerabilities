@@ -18,7 +18,7 @@ package uk.gov.hmrc.vulnerabilities.v2.service
 
 import javax.inject.Singleton
 import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.*
-import uk.gov.hmrc.vulnerabilities.v2.model.deployment.*
+import uk.gov.hmrc.vulnerabilities.v2.model.deployment.OccurrenceState
 
 trait InitialWorkflowPolicy:
   def initialValues(context: InitialWorkflowContext): Either[ScanPublicationError, InitialWorkflowValues]
@@ -29,20 +29,8 @@ class UnavailableInitialWorkflowPolicy extends InitialWorkflowPolicy:
     Left(ScanPublicationError.WorkflowPolicyUnavailable(context.finding.vulnerabilityId))
 
 @Singleton
-class TemporaryInitialWorkflowPolicy extends InitialWorkflowPolicy:
+class CalculatedInitialWorkflowPolicy extends InitialWorkflowPolicy:
   override def initialValues(context: InitialWorkflowContext): Either[ScanPublicationError, InitialWorkflowValues] =
-    Right(
-      InitialWorkflowValues(
-        priority = Priority.monitor,
-        state = OccurrenceState.actionable,
-        sla = DeploymentSla(
-          deadline = None,
-          breached = false,
-          nearBreach = false,
-          status = None,
-          clockStartedAt = None,
-          breachedAt = None
-        ),
-        synthetic = true
-      )
-    )
+    val priority = SlaPolicy.priority(context.finding.cvss, context.epss, context.kev, context.internetFacing)
+    val sla = SlaPolicy.initial(priority, context.observedAt, context.observedAt)
+    Right(InitialWorkflowValues(priority, OccurrenceState.actionable, sla))

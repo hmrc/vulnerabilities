@@ -27,7 +27,6 @@ import play.api.libs.json.Json
 import play.api.libs.ws.writeableOf_JsValue
 import uk.gov.hmrc.http.{BadRequestException, HeaderCarrier, StringContextOps, UpstreamErrorResponse}
 import uk.gov.hmrc.http.client.{HttpClientV2, readEitherSource}
-import uk.gov.hmrc.play.bootstrap.config.ServicesConfig
 import uk.gov.hmrc.vulnerabilities.model.{ArtifactoryToken, ServiceName, Version}
 import uk.gov.hmrc.vulnerabilities.v2.model.xray.{XrayArtifactStatus, XrayReport}
 
@@ -40,12 +39,11 @@ final class InvalidXrayResponse(
 
 @Singleton
 class XrayConnector @Inject() (
-  servicesConfig: ServicesConfig,
   httpClientV2  : HttpClientV2,
   configuration : Configuration
 )(using ExecutionContext, Materializer):
 
-  private val baseUrl = servicesConfig.baseUrl("xray-v2")
+  private val baseUrl = configuration.get[String]("xray.url")
   private val maxExportBytes =
     val configured = configuration.get[Long]("v2.xray.max-export-bytes")
     require(configured > 0 && configured < Int.MaxValue, "v2.xray.max-export-bytes must be between 1 and Int.MaxValue - 1")
