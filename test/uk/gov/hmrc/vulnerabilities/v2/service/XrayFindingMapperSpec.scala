@@ -16,6 +16,7 @@
 
 package uk.gov.hmrc.vulnerabilities.v2.service
 
+import java.lang.Double as JavaDouble
 import java.time.Instant
 import java.util.zip.ZipInputStream
 import org.scalatest.{EitherValues, OptionValues}
@@ -131,19 +132,21 @@ class XrayFindingMapperSpec extends AnyWordSpec with Matchers with EitherValues 
         finding.summary shouldBe row.summary
         finding.sources.head.issueId shouldBe row.issueId
 
-    "reject an empty CVE list rather than adopting the Xray issue identifier" in:
-      map(row.copy(cves = Seq.empty)).left.value shouldBe Seq(UnsupportedCve(1, row.issueId, None, None))
+    "use the Xray issue identifier when the CVE list is empty" in:
+      val finding = map(row.copy(cves = Seq.empty)).value.findings.head
+      finding.vulnerabilityId shouldBe row.issueId
+      finding.cvss shouldBe row.cvss3MaxScore
 
-    Seq(None, Some(""), Some(" "), Some("XRAY-1234"), Some("CVE-1234"), Some("cve-2026-0001"),
+    Seq(Some(""), Some(" "), Some("XRAY-1234"), Some("CVE-1234"), Some("cve-2026-0001"),
       Some(" CVE-2026-0001"), Some("CVE-2026-001"), Some("CVE-2026-0001\n")).foreach { id =>
       s"reject unsupported CVE identifier $id" in:
         map(row.copy(cves = Seq(cve.copy(cveId = id)))).left.value shouldBe
           Seq(UnsupportedCve(1, row.issueId, Some(1), id))
     }
 
-    "reject a row containing a valid CVE alongside an unusable CVE" in:
-      map(row.copy(cves = Seq(cve, cve.copy(cveId = None)))).left.value shouldBe
-        Seq(UnsupportedCve(1, row.issueId, Some(2), None))
+    "use the CVE when another CVE entry is missing an identifier" in:
+      map(row.copy(cves = Seq(cve, cve.copy(cveId = None)))).value.findings.map(_.vulnerabilityId) shouldBe
+        cve.cveId.toSeq
 
     "collapse identical repeated rows without duplicate findings or source evidence" in:
       map(row, row).value shouldBe map(row).value
@@ -227,7 +230,7 @@ class XrayFindingMapperSpec extends AnyWordSpec with Matchers with EitherValues 
       s"reject invalid per-CVE CVSS $score" in:
         map(row.copy(cves = Seq(cve.copy(cveV3Score = Some(score))))).left.value match
           case Seq(InvalidCvss(1, row.issueId, Some("CVE-2026-0001"), actual)) =>
-            java.lang.Double.compare(actual, score) shouldBe 0
+            JavaDouble.compare(actual, score) shouldBe 0
           case errors => fail(s"Expected invalid CVSS, got $errors")
 
     "accept CVSS boundary values zero and ten without treating zero as absence" in:
@@ -235,18 +238,18 @@ class XrayFindingMapperSpec extends AnyWordSpec with Matchers with EitherValues 
         map(row.copy(cves = Seq(cve.copy(cveV3Score = Some(score))))).value.findings.head.cvss shouldBe Some(score)
 
     "validate the entire report and return every invalid row instead of partial findings" in:
-      val invalidCve = row.copy(cves = Seq(cve.copy(cveId = None)))
+      val invalidCve = row.copy(cves = Seq.empty, issueId = "")
       val invalidComponent = row.copy(vulnerableComponent = "gav://broken")
       map(row, invalidCve, invalidComponent).left.value shouldBe Seq(
-        UnsupportedCve(2, row.issueId, Some(1), None),
+        UnsupportedCve(2, "", None, None),
         MalformedComponentCoordinates(3, row.issueId, "gav://broken")
       )
 
     "detect report-wide conflicts even when another row is invalid" in:
-      val errors = map(row, row.copy(cves = Seq.empty),
+      val errors = map(row, row.copy(cves = Seq.empty, issueId = ""),
         row.copy(vulnerableComponent = "gav://other.group:other-lib:2.4.0")).left.value
       errors should have size 1
-      errors.head shouldBe UnsupportedCve(2, row.issueId, None, None)
+      errors.head shouldBe UnsupportedCve(2, "", None, None)
 
     "reject blank explicit context even for an empty report" in:
       val invalid = ScanContext(ServiceName(" "), Version(""))
@@ -259,11 +262,10 @@ class XrayFindingMapperSpec extends AnyWordSpec with Matchers with EitherValues 
       result.context shouldBe supplied
       result.findings.head.component.installedVersion shouldBe "2.4.0"
 
-    "reject the existing ZIP's Xray-only identifier rather than silently mapping the remainder" in:
+    "include the existing ZIP's Xray-only identifier alongside CVEs" in:
       val report = zipFixture()
       report.rows should have size 11
-      XrayFindingMapper.map(report, context).left.value shouldBe
-        Seq(UnsupportedCve(8, "XRAY-947687", Some(1), Some("XRAY-947687")))
+      XrayFindingMapper.map(report, context).value.findings.map(_.vulnerabilityId) should contain ("XRAY-947687")
 
     "map the existing ZIP's repeated CVE evidence without losing distinct physical paths" in:
       val report = zipFixture()

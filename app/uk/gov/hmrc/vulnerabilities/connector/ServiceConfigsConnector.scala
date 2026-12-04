@@ -17,7 +17,7 @@
 package uk.gov.hmrc.vulnerabilities.connector
 
 import play.api.libs.functional.syntax.*
-import play.api.libs.json.{Json, Reads, __}
+import play.api.libs.json.{JsObject, JsValue, Json, Reads, __}
 import uk.gov.hmrc.http.{HeaderCarrier, HttpReads, StringContextOps}
 import uk.gov.hmrc.http.client.HttpClientV2
 import uk.gov.hmrc.play.bootstrap.config.ServicesConfig
@@ -42,6 +42,17 @@ class ServiceConfigsConnector @Inject()(
     httpClientV2
       .get(url"$url/service-configs/service-repo-names")
       .execute[Seq[ArtefactToRepo]]
+
+  def publicFrontendServices()(using HeaderCarrier): Future[Set[String]] =
+    httpClientV2
+      .get(url"$url/routes?routeType=frontend")
+      .execute[JsValue]
+      .map: json =>
+        json.as[Seq[JsObject]].collect {
+          case route if Set("production", "externaltest").contains((route \ "environment").as[String]) &&
+            !(route \ "redirection").asOpt[Boolean].contains(true) =>
+            (route \ "serviceName").as[String]
+        }.toSet
 
   def deploymentConfigForService(serviceName: String)(using HeaderCarrier): Future[Seq[DeploymentConfig]] =
     given Reads[DeploymentConfig] = DeploymentConfig.reads

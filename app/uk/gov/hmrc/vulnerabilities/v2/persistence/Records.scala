@@ -83,12 +83,37 @@ case class ServiceOccurrenceRecord(
   priority: Priority,
   state: OccurrenceState,
   sla: DeploymentSla,
-  synthetic_initialisation: Option[Boolean] = None
+  synthetic_initialisation: Option[Boolean] = None,
+  internet_facing: Option[Boolean] = None,
+  state_changed_at: Option[Instant] = None,
+  justification: Option[String] = None
 )
 object ServiceOccurrenceRecord:
   private given Format[Instant] = MongoJavatimeFormats.instantFormat
-  private given OFormat[DeploymentSla] = Json.format[DeploymentSla]
-  val mongoFormat: OFormat[ServiceOccurrenceRecord] = Json.format[ServiceOccurrenceRecord]
+  private val slaFormat: OFormat[DeploymentSla] =
+    ( (__ \ "deadline"      ).formatNullable[Instant]
+    ~ (__ \ "breached"      ).format[Boolean]
+    ~ (__ \ "nearBreach"    ).format[Boolean]
+    ~ (__ \ "status"        ).formatNullable[String]
+    ~ (__ \ "clockStartedAt").formatNullable[Instant]
+    ~ (__ \ "breachedAt"    ).formatNullable[Instant]
+    ~ (__ \ "pausedAt"      ).formatNullable[Instant]
+    ~ (__ \ "pausedMillis"  ).format[Long]
+    )(DeploymentSla.apply, Tuple.fromProductTyped)
+
+  val mongoFormat: OFormat[ServiceOccurrenceRecord] =
+    ( (__ \ "vuln_id"                 ).format[String]
+    ~ (__ \ "service"                 ).format[String]
+    ~ (__ \ "occurrence_id"           ).format[String]
+    ~ (__ \ "first_detected"          ).format[Instant]
+    ~ (__ \ "priority"                ).format[Priority](Priority.format)
+    ~ (__ \ "state"                   ).format[OccurrenceState]
+    ~ (__ \ "sla"                     ).format[DeploymentSla](slaFormat)
+    ~ (__ \ "synthetic_initialisation").formatNullable[Boolean]
+    ~ (__ \ "internet_facing"         ).formatNullable[Boolean]
+    ~ (__ \ "state_changed_at"        ).formatNullable[Instant]
+    ~ (__ \ "justification"           ).formatNullable[String]
+    )(ServiceOccurrenceRecord.apply, Tuple.fromProductTyped)
 
 case class ScanRecord(
   service_name: String,

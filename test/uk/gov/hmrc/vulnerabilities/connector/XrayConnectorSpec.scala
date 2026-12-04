@@ -26,12 +26,10 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatestplus.mockito.MockitoSugar
 import play.api.Configuration
-import play.api.libs.json.{Format, JsError, JsResult, JsSuccess, JsValue, Json}
 import uk.gov.hmrc.crypto.Sensitive.SensitiveString
 import uk.gov.hmrc.http.{HeaderCarrier, UpstreamErrorResponse}
 import uk.gov.hmrc.http.test.{HttpClientV2Support, WireMockSupport}
-import uk.gov.hmrc.vulnerabilities.model.Report.Vulnerability
-import uk.gov.hmrc.vulnerabilities.model.{ArtifactoryToken, ImportedBy, Report, ServiceName, Version}
+import uk.gov.hmrc.vulnerabilities.model.{ArtifactoryToken, ServiceName, Version}
 
 import java.time.temporal.ChronoUnit
 import java.time.{Clock, Instant, LocalDate, ZoneOffset}

@@ -33,7 +33,8 @@ import uk.gov.hmrc.crypto.Sensitive.SensitiveString
 import uk.gov.hmrc.http.{BadRequestException, HeaderCarrier, RequestId, UpstreamErrorResponse}
 import uk.gov.hmrc.http.test.{HttpClientV2Support, WireMockSupport}
 import uk.gov.hmrc.play.bootstrap.config.ServicesConfig
-import uk.gov.hmrc.vulnerabilities.v2.connector.XrayConnector
+import uk.gov.hmrc.vulnerabilities.v2.connector.{InvalidXrayResponse, XrayConnector}
+import scala.util.Try
 import uk.gov.hmrc.vulnerabilities.model.{ArtifactoryToken, ServiceName, Version}
 import uk.gov.hmrc.vulnerabilities.v2.model.xray.XrayReport
 import scala.concurrent.Await
@@ -156,7 +157,7 @@ class XrayConnectorISpec
       s"reject malformed documented artefact status $index" in:
         stubFor(post(urlEqualTo("/xray/api/v1/artifact/status")).willReturn(okJson(body)))
         connector().checkArtifactStatus("repo", "path")(token).failed.futureValue shouldBe
-          a[uk.gov.hmrc.vulnerabilities.v2.connector.InvalidXrayResponse]
+          an[InvalidXrayResponse]
     }
 
     Seq(401, 403, 404, 429, 500).foreach: status =>
@@ -328,7 +329,7 @@ class XrayConnectorISpec
 
     Seq("", "path/", "path/*service.tgz", "path/service?.tgz", ".", "..").foreach: path =>
       s"reject invalid artefact path '$path' before sending a generation request" in:
-        val error = scala.util.Try(connector().generateReport(service, version, path)(token))
+        val error = Try(connector().generateReport(service, version, path)(token))
           .fold(identity, _.failed.futureValue)
         error shouldBe a[BadRequestException]
         wireMockServer.verify(0, postRequestedFor(urlEqualTo("/xray/api/v1/reports/vulnerabilities")))
@@ -340,7 +341,7 @@ class XrayConnectorISpec
         () => client.downloadAndUnzipReport(-1, service, version)(token),
         () => client.deleteReportFromXray(0)(token)
       ).foreach: call =>
-        scala.util.Try(call()).fold(identity, _.failed.futureValue) shouldBe a[BadRequestException]
+        Try(call()).fold(identity, _.failed.futureValue) shouldBe a[BadRequestException]
       wireMockServer.getAllServeEvents shouldBe empty
 
     "reject malformed report-generation responses" in:

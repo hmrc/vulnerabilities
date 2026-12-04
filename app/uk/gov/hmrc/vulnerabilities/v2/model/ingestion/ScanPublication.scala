@@ -35,7 +35,10 @@ final case class InitialWorkflowValues(
 final case class InitialWorkflowContext(
   context: ScanContext,
   finding: ScannerFinding,
-  observedAt: Instant
+  observedAt: Instant,
+  epss: Option[Double] = None,
+  kev: Option[Boolean] = None,
+  internetFacing: Option[Boolean] = None
 )
 
 final case class PublishScan(
