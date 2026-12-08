@@ -17,10 +17,10 @@
 package uk.gov.hmrc.vulnerabilities.v2.persistence
 
 import javax.inject.{Inject, Singleton}
-import org.mongodb.scala.model.{IndexModel, IndexOptions, Indexes}
+import org.mongodb.scala.model.{Filters, IndexModel, IndexOptions, Indexes}
 import uk.gov.hmrc.mongo.MongoComponent
 import uk.gov.hmrc.mongo.play.json.PlayMongoRepository
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future}
 
 @Singleton
 class ScanAttemptRepository @Inject()(mongo: MongoComponent)(using ExecutionContext)
@@ -38,3 +38,12 @@ class ScanAttemptRepository @Inject()(mongo: MongoComponent)(using ExecutionCont
     replaceIndexes = false
   ):
   override lazy val requiresTtlIndex = false
+
+  def hasPublished(runId: String, service: String, version: String): Future[Boolean] =
+    val filter = Filters.and(
+      Filters.equal("run_id", runId),
+      Filters.equal("service_name", service),
+      Filters.equal("service_version", version),
+      Filters.exists("receipt")
+    )
+    collection.find(filter).headOption().map(_.exists(_.receipt.nonEmpty))

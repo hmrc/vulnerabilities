@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock, Instant}
 import java.time.temporal.ChronoUnit.MILLIS
 import java.util.UUID
+import scala.util.control.NonFatal
 import javax.inject.{Inject, Singleton}
 import org.mongodb.scala.{MongoException, ObservableFuture, SingleObservableFuture}
 import org.mongodb.scala.bson.BsonDocument
@@ -29,7 +30,6 @@ import play.api.{Configuration, Logger}
 import play.api.libs.json.*
 import uk.gov.hmrc.vulnerabilities.model.{ServiceName, Version}
 import uk.gov.hmrc.vulnerabilities.v2.model.deployment.ImportedBy
-import uk.gov.hmrc.vulnerabilities.v2.model.deployment.OccurrenceState
 import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.*
 import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.ScanPublicationError.*
 import uk.gov.hmrc.vulnerabilities.v2.persistence.*
@@ -45,6 +45,8 @@ class ScanPublisher @Inject()(
   attempts: ScanAttemptRepository,
   vulnerabilityHistory: VulnerabilityHistoryRepository,
   occurrenceHistory: OccurrenceHistoryRepository,
+  transactions: MongoTransactionHandler,
+  reconciliation: SlaReconciliationService,
   clock: Clock,
   policy: InitialWorkflowPolicy,
   config: Configuration
@@ -133,32 +135,26 @@ class ScanPublisher @Inject()(
       if finding.sources.isEmpty then reject(InvalidInput("Publication requires a scanner publication date"))
       val component = finding.component
       val tokens = Seq(component.group, component.artefact, component.installedVersion)
-      if !finding.vulnerabilityId.matches("CVE-[0-9]{4}-[0-9]{4,}") ||
+      if !finding.vulnerabilityId.matches("CVE-[0-9]{4}-[0-9]{4,}") &&
+          !finding.sources.exists(_.issueId == finding.vulnerabilityId && !finding.vulnerabilityId.isBlank) ||
         tokens.exists(t => t.isEmpty || t.exists(c => c.isWhitespace || c.isSpaceChar || ":/?#".contains(c))) ||
         finding.cvss.exists(s => !s.isFinite || s < 0 || s > 10)
-      then reject(InvalidInput("Publication requires validated CVE, Maven coordinates and optional CVSS"))
+      then reject(InvalidInput("Publication requires a validated CVE or Xray issue ID, Maven coordinates and optional CVSS"))
 
   private case class Plan(
     before: Map[String, VulnerabilityRecord],
     after: Map[String, VulnerabilityRecord],
     newEvidence: Map[String, SlugOccurrenceRecord],
     newWorkflows: Seq[ServiceOccurrenceRecord],
-    reopenedWorkflows: Seq[WorkflowReopening],
     changes: EvidenceChanges
-  )
-
-  private case class WorkflowReopening(
-    workflow: ServiceOccurrenceRecord,
-    newState: OccurrenceState,
-    previousCvss: Double,
-    newCvss: Double
   )
 
   private case class PublicationState(
     previous: Seq[SlugOccurrenceRecord],
     global: Seq[VulnerabilityRecord],
     retained: Seq[SlugOccurrenceRecord],
-    existingWorkflows: Seq[ServiceOccurrenceRecord]
+    existingWorkflows: Seq[ServiceOccurrenceRecord],
+    internetFacing: Option[Boolean]
   )
 
   private def publishOperations(
@@ -167,11 +163,10 @@ class ScanPublisher @Inject()(
   ): Future[ScanPublicationReceipt] =
     val context = input.findings.context
     for
-      state <- loadPublicationState(input, attempt)
-      plan = prepare(input, state.global, state.previous, state.retained, state.existingWorkflows, publishedAt, occurrenceIds)
-      _ <- writeDetails(input, attempt, plan, publishedAt)
-      _ <- writeWorkflows(input, attempt, plan, publishedAt)
-      _ <- writeEvidence(context, plan)
+      state   <- loadPublicationState(input, attempt)
+      plan    =  prepare(input, state.global, state.previous, state.retained, state.existingWorkflows, state.internetFacing, publishedAt, occurrenceIds)
+      _       <- writeDetails(input, attempt, plan, publishedAt)
+      _       <- writeEvidence(context, plan)
       receipt <- persistPublication(input, attempt, digest, publishedAt, plan)
     yield receipt
 
@@ -194,7 +189,16 @@ class ScanPublisher @Inject()(
       _ = bound(retained.size, maximumObservations, "Global compatibility evidence exceeds the observation limit")
       existingWorkflows <- if ids.isEmpty then Future.successful(Seq.empty[ServiceOccurrenceRecord])
         else workflows.findByIds(context.serviceName.asString, ids, maximum * 2)
-    yield PublicationState(previous, global, retained, existingWorkflows)
+      internetFacing <-
+        val existingIds = existingWorkflows.map(_.vuln_id).toSet
+        if input.workflowInitialisation == WorkflowInitialisation.UsePolicy &&
+          input.findings.findings.exists(finding => !existingIds.contains(finding.vulnerabilityId)) then
+          workflows.findStoredInternetExposure(context.serviceName.asString).recover:
+            case NonFatal(error) =>
+              logger.warn(s"Could not read stored exposure for ${context.serviceName.asString}", error)
+              None
+        else Future.successful(None)
+    yield PublicationState(previous, global, retained, existingWorkflows, internetFacing)
 
   private def persistPublication(
     input: PublishScan,
@@ -224,6 +228,7 @@ class ScanPublisher @Inject()(
     previous: Seq[SlugOccurrenceRecord],
     retained: Seq[SlugOccurrenceRecord],
     existingWorkflows: Seq[ServiceOccurrenceRecord],
+    internetFacing: Option[Boolean],
     publishedAt: Instant,
     occurrenceIds: Map[String, String]
   ): Plan =
@@ -234,10 +239,9 @@ class ScanPublisher @Inject()(
     val otherEvidence = retained.filterNot(e => e.service == context.serviceName.asString && e.service_version == context.appVersion.original)
     val after = buildUpdatedDetails(input, before, otherEvidence)
     val newEvidence = buildEvidence(input, context, oldEvidence)
-    val newWorkflows = initialiseMissingWorkflows(input, context, existingWorkflows, publishedAt, occurrenceIds)
+    val newWorkflows = initialiseMissingWorkflows(input, context, existingWorkflows, after, internetFacing, publishedAt, occurrenceIds)
     val changes = calculateEvidenceChanges(oldEvidence, newEvidence.toMap)
-    val reopenedWorkflows = planWorkflowReopenings(input, before, existingWorkflows)
-    Plan(before, after, newEvidence.toMap, newWorkflows, reopenedWorkflows, changes)
+    Plan(before, after, newEvidence.toMap, newWorkflows, changes)
 
   private def validateExistingData(
     global: Seq[VulnerabilityRecord],
@@ -300,11 +304,11 @@ class ScanPublisher @Inject()(
     previous: Option[SlugOccurrenceRecord]
   ): Seq[ImportedBy] =
     input.importedBy.get(finding.observationKey)
-      .map(_.map(d => ImportedBy(d.group, d.artefact, d.version, Some(d.scope))))
+      .map(_.map(d => ImportedBy(d.group, d.artefact, d.version, d.scope)))
       .orElse:
         Option.when(observationCount == 1):
           input.importedBy.get(finding.vulnerabilityId)
-            .map(_.map(d => ImportedBy(d.group, d.artefact, d.version, Some(d.scope))))
+            .map(_.map(d => ImportedBy(d.group, d.artefact, d.version, d.scope)))
             .orElse(previous.map(_.imported_by))
             .getOrElse(reject(MissingImportedBy(finding.vulnerabilityId)))
       .orElse:
@@ -316,6 +320,8 @@ class ScanPublisher @Inject()(
     input: PublishScan,
     context: ScanContext,
     existingWorkflows: Seq[ServiceOccurrenceRecord],
+    vulnerabilityDetails: Map[String, VulnerabilityRecord],
+    internetFacing: Option[Boolean],
     publishedAt: Instant,
     occurrenceIds: Map[String, String]
   ): Seq[ServiceOccurrenceRecord] =
@@ -327,10 +333,13 @@ class ScanPublisher @Inject()(
       .filterNot(f => existingWorkflows.exists(_.vuln_id == f.vulnerabilityId))
       .map: finding =>
         if input.workflowInitialisation != WorkflowInitialisation.UsePolicy then reject(InitialisationRequired(finding.vulnerabilityId))
-        val values = policy.initialValues(InitialWorkflowContext(context, finding, publishedAt)).fold(reject, identity)
+        val details = vulnerabilityDetails(finding.vulnerabilityId)
+        val initialContext = InitialWorkflowContext(context, finding.copy(cvss = details.cvss_score),
+          publishedAt, details.epss, details.kev, internetFacing)
+        val values = policy.initialValues(initialContext).fold(reject, identity)
         ServiceOccurrenceRecord(finding.vulnerabilityId, context.serviceName.asString,
           occurrenceIds(finding.vulnerabilityId), publishedAt, values.priority, values.state, values.sla,
-          synthetic_initialisation = Some(values.synthetic))
+          synthetic_initialisation = Some(values.synthetic), internet_facing = internetFacing)
 
   private def calculateEvidenceChanges(
     oldEvidence: Map[String, SlugOccurrenceRecord],
@@ -350,24 +359,6 @@ class ScanPublisher @Inject()(
       withoutRunId(old) != withoutRunId(current)
     EvidenceChanges(added.toSeq.sorted, changed.toSeq.sorted, removed.toSeq.sorted)
 
-  private def planWorkflowReopenings(
-    input: PublishScan,
-    previousDetails: Map[String, VulnerabilityRecord],
-    existingWorkflows: Seq[ServiceOccurrenceRecord]
-  ): Seq[WorkflowReopening] =
-    val workflowsById = existingWorkflows.map(workflow => workflow.vuln_id -> workflow).toMap
-    input.findings.findings.flatMap: finding =>
-      workflowsById.get(finding.vulnerabilityId).flatMap: workflow =>
-        val previousCvss = previousDetails.get(finding.vulnerabilityId).flatMap(_.cvss_score)
-        val incomingCvss = finding.cvss
-        Option.when(
-          workflow.state != OccurrenceState.actionable &&
-            (for
-              previous <- previousCvss
-              incoming <- incomingCvss
-            yield incoming > previous).getOrElse(false)
-        )(WorkflowReopening(workflow, OccurrenceState.actionable, previousCvss.get, incomingCvss.get))
-
   private def scannerFields(v: VulnerabilityRecord): JsObject =
     Json.obj("vuln_id" -> v.vuln_id, "summary" -> v.summary, "vuln_component" -> v.vuln_component,
       "fixed_version" -> v.fixed_version, "references" -> v.references.getOrElse(Seq.empty),
@@ -383,21 +374,39 @@ class ScanPublisher @Inject()(
   private def writeDetails(
     input: PublishScan, attempt: ScanAttemptRecord, plan: Plan, now: Instant
   ): Future[Unit] =
+    val findings = input.findings.findings.map(finding => finding.vulnerabilityId -> finding).toMap
+    val newWorkflows = plan.newWorkflows.map(workflow => workflow.vuln_id -> workflow).toMap
     serial((plan.before.keySet ++ plan.after.keySet).toSeq.sorted): id =>
-      val next = plan.after.get(id)
-      val old = plan.before.get(id)
-      val write = old match
-        case None =>
-          details.collection.insertOne(next.get.copy(scanner_revision = Some(1L))).toFuture().map(_ => ())
-        case Some(_) =>
-          val update = Json.obj("$inc" -> Json.obj("scanner_revision" -> 1L)) ++
-            next.fold(Json.obj())(v => Json.obj("$set" -> scannerFields(v)))
-          details.collection.updateOne(Filters.equal("vuln_id", id), BsonDocument(Json.stringify(update)))
-            .toFuture().map(_ => ())
-      write.flatMap: _ =>
-        writeHistoryIfDetailsChanged(input, attempt, plan, id, old, next, now)
+      val finding = findings.get(id)
+      transactions.run: transaction =>
+        details.findById(transaction, id).flatMap: old =>
+          if old.flatMap(_.scanner_revision) != plan.before.get(id).flatMap(_.scanner_revision) then
+            reject(ScannerConflict(id, Seq("scanner_revision"), Seq(input.findings.context)))
+          val next = plan.after.get(id).map: planned =>
+            planned.copy(
+              cvss_score = finding.flatMap(_.cvss).orElse(old.flatMap(_.cvss_score)),
+              epss = old.flatMap(_.epss),
+              kev = old.flatMap(_.kev)
+            )
+          for
+            _ <- details.writeScannerFields(transaction, id, old.isDefined, next, next.map(scannerFields))
+            _ <- writeHistoryIfDetailsChanged(transaction, input, attempt, plan, id, old, next, now)
+            _ <- (old, next) match
+              case (Some(previous), Some(updated)) if previous.cvss_score != updated.cvss_score =>
+                reconciliation.reconcileSignalUpdate(transaction, previous, updated, now, "xray")
+              case _ => Future.unit
+            _ <- (newWorkflows.get(id), finding, next) match
+              case (Some(workflow), Some(observation), Some(updated)) =>
+                val context = InitialWorkflowContext(input.findings.context, observation.copy(cvss = updated.cvss_score),
+                  now, updated.epss, updated.kev, workflow.internet_facing)
+                val values = policy.initialValues(context).fold(reject, identity)
+                writeNewWorkflow(transaction, input, attempt,
+                  workflow.copy(priority = values.priority, state = values.state, sla = values.sla), now)
+              case _ => Future.unit
+          yield ()
 
   private def writeHistoryIfDetailsChanged(
+    transaction: MongoTransactionHandler.Transaction,
     input: PublishScan,
     attempt: ScanAttemptRecord,
     plan: Plan,
@@ -409,36 +418,25 @@ class ScanPublisher @Inject()(
     next match
       case Some(value) if old.isEmpty || old.exists(previous => scannerFields(previous) != scannerFields(value)) =>
         val eventType = if old.isEmpty then "vulnerability_created" else "details_updated"
-        vulnerabilityHistory.collection.insertOne(history(input, attempt, id, None, eventType, now,
+        vulnerabilityHistory.insert(transaction, history(input, attempt, id, None, eventType, now,
           Json.obj("before" -> old.map(scannerFields), "after" -> scannerFields(value)),
-          plan.newWorkflows.exists(_.synthetic_initialisation.contains(true)))).toFuture().map(_ => ())
+          plan.newWorkflows.exists(_.synthetic_initialisation.contains(true))))
       case _ => Future.unit
 
-  private def writeWorkflows(
-    input: PublishScan, attempt: ScanAttemptRecord, plan: Plan, now: Instant
+  private def writeNewWorkflow(
+    transaction: MongoTransactionHandler.Transaction,
+    input: PublishScan,
+    attempt: ScanAttemptRecord,
+    workflow: ServiceOccurrenceRecord,
+    now: Instant
   ): Future[Unit] =
     for
-      _ <- serial(plan.newWorkflows): workflow =>
-        for
-          _ <- workflows.collection.insertOne(workflow).toFuture()
-          _ <- occurrenceHistory.collection.insertOne(history(input, attempt, workflow.vuln_id,
-            Some(workflow.service), "occurrence_created", now,
-            Json.obj("after" -> ServiceOccurrenceRecord.mongoFormat.writes(workflow),
-              "synthetic" -> workflow.synthetic_initialisation.contains(true)),
-            workflow.synthetic_initialisation.contains(true))).toFuture()
-        yield ()
-      _ <- serial(plan.reopenedWorkflows)(reopen =>
-        workflows.collection.updateOne(
-          Filters.and(Filters.equal("vuln_id", reopen.workflow.vuln_id),
-            Filters.equal("service", reopen.workflow.service)),
-          set(Json.obj("state" -> reopen.newState))).toFuture().flatMap: _ =>
-            occurrenceHistory.collection.insertOne(history(input, attempt, reopen.workflow.vuln_id,
-              Some(reopen.workflow.service), "occurrence_reopened", now,
-              Json.obj("before" -> reopen.workflow.state, "after" -> reopen.newState,
-                "previousCvss" -> reopen.previousCvss, "newCvss" -> reopen.newCvss,
-                "reason" -> "CVSS severity increased"),
-              syntheticInitialisation = false)).toFuture().map(_ => ())
-      )
+      _ <- workflows.insert(transaction, workflow)
+      _ <- occurrenceHistory.insert(transaction, history(input, attempt, workflow.vuln_id,
+        Some(workflow.service), "occurrence_created", now,
+        Json.obj("after" -> ServiceOccurrenceRecord.mongoFormat.writes(workflow),
+          "synthetic" -> workflow.synthetic_initialisation.contains(true)),
+        workflow.synthetic_initialisation.contains(true)))
     yield ()
 
   private def writeEvidence(context: ScanContext, plan: Plan): Future[Unit] =

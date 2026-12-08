@@ -16,17 +16,42 @@
 
 package uk.gov.hmrc.vulnerabilities.v2.service
 
-import javax.inject.Singleton
+import javax.inject.{Inject, Singleton}
+import uk.gov.hmrc.http.HeaderCarrier
+import uk.gov.hmrc.vulnerabilities.connector.{ArtefactProcessorConnector, ServiceConfigsConnector}
+import uk.gov.hmrc.vulnerabilities.model.{ArtefactName, RepoName}
+import uk.gov.hmrc.vulnerabilities.util.DependencyGraphParser
+import scala.concurrent.ExecutionContext
 import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.*
 import scala.concurrent.Future
 
 trait DependencyEvidenceService:
-  def importedBy(findings: ScannerFindings): Future[Either[IngestionFailure, Map[String, Seq[ImportedDependency]]]]
+  def importedBy(findings: ScannerFindings)(using HeaderCarrier): Future[Either[IngestionFailure, Map[String, Seq[ImportedDependency]]]]
 
 @Singleton
-class UnavailableDependencyEvidenceService extends DependencyEvidenceService:
-  // TODO(BDOG-3994): Confirm the authoritative dependency evidence contract before implementing this.
-  override def importedBy(findings: ScannerFindings): Future[Either[IngestionFailure, Map[String, Seq[ImportedDependency]]]] =
-    Future.successful:
-      if findings.findings.isEmpty then Right(Map.empty)
-      else Left(IngestionFailure.DependencyEvidenceUnavailable("Dependency source and interpretation are not approved"))
+class CompileDependencyEvidenceService @Inject()(
+  configs  : ServiceConfigsConnector,
+  artefacts: ArtefactProcessorConnector
+)(using ExecutionContext) extends DependencyEvidenceService:
+  override def importedBy(findings: ScannerFindings)(using HeaderCarrier): Future[Either[IngestionFailure, Map[String, Seq[ImportedDependency]]]] =
+    val context = findings.context
+    val name = context.serviceName.asString
+    for
+      repos <- configs.artefactToRepos()
+      repo  =  repos.find(_.artefactName == ArtefactName(name)).fold(RepoName(name))(_.repoName)
+      meta  <- artefacts.getMetaArtefact(repo, context.appVersion)
+    yield
+      val graphs = meta.toSeq.flatMap(_.modules.flatMap(_.dependencyDotCompile)).map(DependencyGraphParser.parse)
+      val evidence = findings.findings.map: finding =>
+        val component = finding.component
+        val parents = graphs.flatMap(_.arrows).collect:
+          case arrow if arrow.to.group == component.group && arrow.to.version == component.installedVersion &&
+            (arrow.to.artefact == component.artefact || arrow.to.scalaVersion.exists(version => s"${arrow.to.artefact}_$version" == component.artefact)) =>
+            val parent = arrow.from
+            val artefact = parent.artefact + parent.scalaVersion.fold("")(version => s"_$version")
+            ImportedDependency(parent.group, artefact, parent.version, "compile")
+        .distinct.sortBy(parent => (parent.group, parent.artefact, parent.version))
+        finding.observationKey -> parents
+      evidence.find(_._2.isEmpty) match
+        case Some(_) => Left(IngestionFailure.DependencyEvidenceUnavailable("Compile dependency graph lacks a parent for a finding"))
+        case None    => Right(evidence.toMap)
