@@ -51,8 +51,12 @@ class ScanTrigger @Inject()(
             reconciliation.reconcileScan(service.asString, version.original, exposure)
 
   private def publish(runId: String, service: ServiceName, version: Version, slugUri: String)(using HeaderCarrier): Future[Unit] =
-    val segments = URI.create(slugUri).getPath.split('/').dropWhile(_ != "webstore-local")
-    val input = IngestScan(runId, ScanContext(service, version), segments.mkString("/"), WorkflowInitialisation.UsePolicy)
+    val segments = URI.create(slugUri).getPath.split("/", -1)
+      .dropWhile(segment => segment != "webstore" && segment != "webstore-local" && segment != "slugs-local")
+    val artefact = segments.toList match
+      case "webstore" :: path => ("webstore-local" :: path).mkString("/")
+      case path              => path.mkString("/")
+    val input = IngestScan(runId, ScanContext(service, version), artefact, WorkflowInitialisation.UsePolicy)
     tokens.get().flatMap: stored =>
       val token = stored.getOrElse(ArtifactoryToken(
         SensitiveString(configuration.get[String]("xray.fallback.accessToken")),

@@ -181,7 +181,7 @@ class XrayConnectorISpec
         .withHeader("X-Request-ID", equalTo("v2-xray-contract-check"))
         .withRequestBody(equalToJson(Json.stringify(Json.obj(
           "name" -> reportName,
-          "resources" -> Json.obj("repositories" -> Json.arr(Json.obj("name" -> "webstore-local"))),
+          "resources" -> Json.obj("repositories" -> Json.arr(Json.obj("name" -> "webstore-local"), Json.obj("name" -> "slugs-local"))),
           "filters" -> Json.obj("impacted_artifact" -> "*/service1_5.4.0_0.5.2.tgz")
         )))))
 

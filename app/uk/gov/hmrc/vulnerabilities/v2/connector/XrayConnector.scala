@@ -74,7 +74,7 @@ class XrayConnector @Inject() (
       throw new BadRequestException("Service name and version must not be blank")
     s"AppSec-v2-report-${serviceName.asString}_${version.original.replace('.', '_')}"
 
-  private def artefactName(path: String): String =
+  private def exactArtefactName(path: String): String =
     val basename = path.substring(path.lastIndexOf('/') + 1)
     if basename.isBlank
     || basename == "."
@@ -87,13 +87,12 @@ class XrayConnector @Inject() (
     basename
 
   def generateReport(
-    serviceName: ServiceName, 
-    version: Version, 
-    path: String
-  )(token: ArtifactoryToken)
-   (using HeaderCarrier): Future[XrayReport.ReportRequest] =
-    val name = toReportName(serviceName, version)
-    val basename = artefactName(path)
+    serviceName: ServiceName,
+    version    : Version,
+    path       : String
+  )(token: ArtifactoryToken)(using HeaderCarrier): Future[XrayReport.ReportRequest] =
+    val reportName = toReportName(serviceName, version)
+    val artefactName = exactArtefactName(path)
     handleXrayFailure(
       httpClientV2
         .post(url"$baseUrl/xray/api/v1/reports/vulnerabilities")
@@ -101,13 +100,20 @@ class XrayConnector @Inject() (
           "Authorization" -> s"Bearer ${token.accessToken.decryptedValue}",
           "Content-Type"  -> "application/json"
         )
-        .withBody(Json.obj(
-          "name"      -> name,
-          "resources" -> Json.obj("repositories" -> Json.arr(Json.obj("name" -> "webstore-local"))),
-          "filters"   -> Json.obj("impacted_artifact" -> s"*/$basename")
-        ))
+        .withBody(
+          Json.obj(
+            "name" -> reportName,
+            "resources" -> Json.obj(
+              "repositories" -> Json.arr(
+                Json.obj("name" -> "webstore-local"),
+                Json.obj("name" -> "slugs-local")
+              )
+            ),
+            "filters" -> Json.obj("impacted_artifact" -> s"*/$artefactName")
+          )
+        )
         .execute[XrayReport.ReportRequest]
-      )
+    )
 
   def checkStatus(
     id: Int
