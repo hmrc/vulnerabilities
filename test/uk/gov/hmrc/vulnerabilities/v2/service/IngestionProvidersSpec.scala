@@ -56,8 +56,8 @@ class IngestionProvidersSpec extends AnyWordSpec with Matchers with EitherValues
 
     "reject zero artefacts and mismatched row counts" in:
       val verifier = JfrogArtifactCoverageVerifier()
-      verifier.verify(input.copy(reportStatus = XrayReport.ReportStatus("completed", 1, 0)))
-        .left.value shouldBe a[CoverageRejected]
+      verifier.verify(input.copy(report = XrayReport(None, Seq.empty),
+        reportStatus = XrayReport.ReportStatus("completed", 0, 0))).left.value shouldBe NoArtefactsScanned
       verifier.verify(input.copy(reportStatus = XrayReport.ReportStatus("completed", 2, 1)))
         .left.value shouldBe a[CoverageRejected]
 

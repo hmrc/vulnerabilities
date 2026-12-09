@@ -29,6 +29,9 @@ class JfrogArtifactCoverageVerifier extends ArtifactCoverageVerifier:
 
   override def verify(input: ArtifactCoverageInput): Either[IngestionFailure, ScanCompletion] =
     val status = input.reportStatus
-    if status.status == "completed" && status.totalArtefacts > 0 && status.numberOfRows == input.report.rows.size then
+    if status.status != "completed" || status.totalArtefacts < 0 || status.numberOfRows != input.report.rows.size then
+      Left(IngestionFailure.CoverageRejected("Xray report status or row count was inconsistent"))
+    else if status.totalArtefacts == 0 then
+      Left(IngestionFailure.NoArtefactsScanned)
+    else
       Right(ScanCompletion(reportSucceeded = true, artefactCoverageVerified = true))
-    else Left(IngestionFailure.CoverageRejected("Xray report did not cover an artefact or its row count was inconsistent"))
