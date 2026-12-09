@@ -58,7 +58,7 @@ Occurrence decisions pause or resume the timer through the v2 workflow service. 
 ### Current limitations
 
 * V2 uses the Xray report’s completion status, artefact count and exported row count to check scan coverage. It relies on that report-level signal for the requested artefact revision.
-* Imported-by evidence comes from the compile dependency graph. Ingestion fails if a finding has no matching parent in the graph.
+* Imported-by evidence comes from the compile dependency graph. Findings without a matching parent are published with no imported-by evidence.
 * Slug creation events trigger V2 scans. There is no scheduled V2 Xray rescan. The EPSS/KEV and SLA schedulers refresh enrichment and SLA status.
 * There is no V2 HTTP endpoint for updating an occurrence decision or manually pausing, resuming or resetting an SLA.
 

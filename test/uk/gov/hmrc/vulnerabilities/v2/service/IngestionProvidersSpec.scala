@@ -111,7 +111,7 @@ class IngestionProvidersSpec extends AnyWordSpec with Matchers with EitherValues
       actual("CVE-2026-0001") shouldBe empty
       actual("CVE-2026-0002") should have size 1
 
-    "report missing evidence when Artefact Processor has no dependency graph" in:
+    "return an empty parent list for each finding when Artefact Processor has no dependency graph" in:
       given ExecutionContext = ExecutionContext.global
       val configs = mock[ServiceConfigsConnector]
       val artefacts = mock[ArtefactProcessorConnector]
@@ -119,8 +119,8 @@ class IngestionProvidersSpec extends AnyWordSpec with Matchers with EitherValues
       when(artefacts.getMetaArtefact(RepoName(eqTo(context.serviceName.asString)), eqTo(context.appVersion))(using eqTo(carrier)))
         .thenReturn(Future.successful(None))
 
-      CompileDependencyEvidenceService(configs, artefacts).importedBy(findings).futureValue.left.value shouldBe
-        a[DependencyEvidenceUnavailable]
+      CompileDependencyEvidenceService(configs, artefacts).importedBy(findings).futureValue.value shouldBe
+        findings.findings.map(_.observationKey -> Seq.empty).toMap
 
     "use JAR filenames only as a fallback and reject matches to multiple dependencies" in:
       given ExecutionContext = ExecutionContext.global
@@ -151,5 +151,5 @@ class IngestionProvidersSpec extends AnyWordSpec with Matchers with EitherValues
       val mismatch = exact.copy(group = "scanner.group")
       lookup(exact, "other.group.example-lib_3-2.4.0.jar").value shouldBe expectedParents
       lookup(mismatch, "actual.group.example-lib_3-2.4.0.jar").value shouldBe expectedParents
-      lookup(mismatch, "example-lib_3-2.4.0.jar").left.value shouldBe a[DependencyEvidenceUnavailable]
-      lookup(mismatch, "missing-lib-2.4.0.jar").left.value shouldBe a[DependencyEvidenceUnavailable]
+      lookup(mismatch, "example-lib_3-2.4.0.jar").value shouldBe empty
+      lookup(mismatch, "missing-lib-2.4.0.jar").value shouldBe empty

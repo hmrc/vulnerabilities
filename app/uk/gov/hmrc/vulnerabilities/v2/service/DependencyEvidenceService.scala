@@ -84,6 +84,4 @@ class CompileDependencyEvidenceService @Inject()(
             s"repo=${repo.asString} metadataFound=${meta.isDefined} compileGraphs=${graphs.size} " +
             s"vulnerabilityId=${finding.vulnerabilityId} component=${component.group}:${component.artefact}:${component.installedVersion}")
         finding.observationKey -> parents
-      evidence.find(_._2.isEmpty) match
-        case Some(_) => Left(IngestionFailure.DependencyEvidenceUnavailable("Compile dependency graph lacks a parent for a finding"))
-        case None    => Right(evidence.toMap)
+      Right(evidence.toMap)
