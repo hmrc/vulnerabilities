@@ -121,3 +121,35 @@ class IngestionProvidersSpec extends AnyWordSpec with Matchers with EitherValues
 
       CompileDependencyEvidenceService(configs, artefacts).importedBy(findings).futureValue.left.value shouldBe
         a[DependencyEvidenceUnavailable]
+
+    "use JAR filenames only as a fallback and reject matches to multiple dependencies" in:
+      given ExecutionContext = ExecutionContext.global
+      val configs = mock[ServiceConfigsConnector]
+      val artefacts = mock[ArtefactProcessorConnector]
+      when(configs.artefactToRepos()(using carrier)).thenReturn(Future.successful(Seq.empty))
+
+      val graph = """digraph "example" {
+                    | "parent:first:1" -> "actual.group:example-lib_3:2.4.0"
+                    | "parent:second:1" -> "actual.group:example-lib_3:2.4.0"
+                    | "parent:third:1" -> "other.group:example-lib_3:2.4.0"
+                    |}""".stripMargin
+      val module = ArtefactProcessorConnector.MetaArtefact.Module(Some(graph))
+      when(artefacts.getMetaArtefact(RepoName(eqTo(context.serviceName.asString)), eqTo(context.appVersion))(using eqTo(carrier)))
+        .thenReturn(Future.successful(Some(ArtefactProcessorConnector.MetaArtefact(Seq(module)))))
+
+      val provider = CompileDependencyEvidenceService(configs, artefacts)
+      val finding = findings.findings.head
+      val expectedParents = Seq(ImportedDependency("parent", "first", "1", "compile"),
+        ImportedDependency("parent", "second", "1", "compile"))
+
+      def lookup(component: MavenComponent, jar: String) =
+        val observation = finding.copy(component = component,
+          sources = finding.sources.map(_.copy(componentPhysicalPath = s"lib/$jar")))
+        provider.importedBy(findings.copy(findings = Seq(observation))).futureValue.map(_(observation.observationKey))
+
+      val exact = MavenComponent("actual.group", "example-lib_3", "2.4.0")
+      val mismatch = exact.copy(group = "scanner.group")
+      lookup(exact, "other.group.example-lib_3-2.4.0.jar").value shouldBe expectedParents
+      lookup(mismatch, "actual.group.example-lib_3-2.4.0.jar").value shouldBe expectedParents
+      lookup(mismatch, "example-lib_3-2.4.0.jar").left.value shouldBe a[DependencyEvidenceUnavailable]
+      lookup(mismatch, "missing-lib-2.4.0.jar").left.value shouldBe a[DependencyEvidenceUnavailable]
