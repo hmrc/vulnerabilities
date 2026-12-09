@@ -47,7 +47,9 @@ class SlugInfoHandler @Inject()(
           artefactProcessorConnector.getSlugInfo(event.serviceName, event.version).flatMap:
             case Some(slug) =>
               scanTrigger.onSlugCreated(message.messageId(), event.serviceName, event.version, slug.uri)
-                .map(_ => MessageAction.Delete(message))
+                .map:
+                  case ScanTrigger.Result.Processed => MessageAction.Delete(message)
+                  case ScanTrigger.Result.Retry     => MessageAction.Ignore(message)
             case None =>
               logger.warn(s"Missing slug info for v2 message ${message.messageId()}")
               Future.successful(MessageAction.Ignore(message))

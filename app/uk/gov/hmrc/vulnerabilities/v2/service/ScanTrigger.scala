@@ -24,7 +24,8 @@ import uk.gov.hmrc.http.HeaderCarrier
 import uk.gov.hmrc.vulnerabilities.model.{ArtifactoryToken, ServiceName, Version}
 import uk.gov.hmrc.vulnerabilities.persistence.ArtifactoryTokenRepository
 import uk.gov.hmrc.vulnerabilities.v2.persistence.ScanAttemptRepository
-import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.{IngestScan, ScanContext, WorkflowInitialisation}
+import uk.gov.hmrc.vulnerabilities.v2.model.ingestion.{IngestScan, IngestionFailure, ScanContext, WorkflowInitialisation}
+import ScanTrigger.Result
 import scala.concurrent.{ExecutionContext, Future}
 
 @Singleton
@@ -38,19 +39,21 @@ class ScanTrigger @Inject()(
 )(using ExecutionContext):
   private val enabled = configuration.get[Boolean]("v2.ingestion.enabled")
 
-  def onSlugCreated(eventId: String, service: ServiceName, version: Version, slugUri: String)(using HeaderCarrier): Future[Unit] =
-    if !enabled then Future.unit
+  def onSlugCreated(eventId: String, service: ServiceName, version: Version, slugUri: String)(using HeaderCarrier): Future[Result] =
+    if !enabled then Future.successful(Result.Processed)
     else
       val runId = s"slug:$eventId"
       attempts.hasPublished(runId, service.asString, version.original).flatMap: published =>
         val publication =
-          if published then Future.unit
+          if published then Future.successful(Result.Processed)
           else publish(runId, service, version, slugUri)
-        publication.flatMap: _ =>
-          internetExposure.publicServices().flatMap: exposure =>
-            reconciliation.reconcileScan(service.asString, version.original, exposure)
+        publication.flatMap:
+          case Result.Retry => Future.successful(Result.Retry)
+          case Result.Processed =>
+            internetExposure.publicServices().flatMap: exposure =>
+              reconciliation.reconcileScan(service.asString, version.original, exposure).map(_ => Result.Processed)
 
-  private def publish(runId: String, service: ServiceName, version: Version, slugUri: String)(using HeaderCarrier): Future[Unit] =
+  private def publish(runId: String, service: ServiceName, version: Version, slugUri: String)(using HeaderCarrier): Future[Result] =
     val segments = URI.create(slugUri).getPath.split("/", -1)
       .dropWhile(segment => segment != "webstore" && segment != "webstore-local" && segment != "slugs-local")
     val artefact = segments.toList match
@@ -64,6 +67,11 @@ class ScanTrigger @Inject()(
       ))
       ingestion.ingest(input)(token).flatMap: outcome =>
         outcome.result match
+          case Left(IngestionFailure.NoArtefactsScanned) => Future.successful(Result.Retry)
           case Left(failure) =>
             Future.failed(new IllegalStateException(s"V2 ingest failed for ${service.asString} ${version.original}: ${failure.productPrefix}"))
-          case Right(_) => Future.unit
+          case Right(_) => Future.successful(Result.Processed)
+
+object ScanTrigger:
+  enum Result:
+    case Processed, Retry
