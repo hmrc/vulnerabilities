@@ -236,8 +236,7 @@ class ScanPublisher @Inject()(
     val before = global.map(v => v.vuln_id -> v).toMap
     val oldEvidence = previous.map(e => e.vuln_id -> e).toMap
     validateExistingData(global, retained, before)
-    val otherEvidence = retained.filterNot(e => e.service == context.serviceName.asString && e.service_version == context.appVersion.original)
-    val after = buildUpdatedDetails(input, before, otherEvidence)
+    val after = buildUpdatedDetails(input, before)
     val newEvidence = buildEvidence(input, context, oldEvidence)
     val newWorkflows = initialiseMissingWorkflows(input, context, existingWorkflows, after, internetFacing, publishedAt, occurrenceIds)
     val changes = calculateEvidenceChanges(oldEvidence, newEvidence.toMap)
@@ -255,24 +254,21 @@ class ScanPublisher @Inject()(
 
   private def buildUpdatedDetails(
     input: PublishScan,
-    existing: Map[String, VulnerabilityRecord],
-    otherEvidence: Seq[SlugOccurrenceRecord]
+    existing: Map[String, VulnerabilityRecord]
   ): Map[String, VulnerabilityRecord] =
     val publicationDates = input.findings.findings.groupMap(_.vulnerabilityId)(_.sources.map(_.published))
       .view.mapValues(_.flatten.min).toMap
+    val summaries = input.findings.findings.iterator
+      .filterNot(_.summary.isBlank)
+      .map(finding => finding.vulnerabilityId -> finding.summary).toMap
     input.findings.findings.map: finding =>
       val id = finding.vulnerabilityId
-      val other = otherEvidence.filter(_.vuln_id == id)
-      val fields = Seq(
-        Option.when(other.exists(_.scanner_observation.exists(_.summary != finding.summary)))("summary")
-      ).flatten
-      if fields.nonEmpty then reject(ScannerConflict(id, fields, other.map(e =>
-        ScanContext(ServiceName(e.service), Version(e.service_version))).distinct))
       val previous = existing.get(id)
+      val summary = summaries.get(id).orElse(previous.map(_.summary)).getOrElse(finding.summary)
       val references = (previous.flatMap(_.references).getOrElse(Seq.empty) ++ finding.references).distinct
       val fixes = finding.fixedVersions
       val publishedDate = (previous.map(_.published_date).toSeq :+ publicationDates(id)).min
-      id -> VulnerabilityRecord(id, finding.summary, finding.component.identity, fixes,
+      id -> VulnerabilityRecord(id, summary, finding.component.identity, fixes,
         finding.cvss.orElse(previous.flatMap(_.cvss_score)), previous.flatMap(_.epss), previous.flatMap(_.kev),
         publishedDate, Some(references), Some(previous.flatMap(_.scanner_revision).getOrElse(0L)))
     .toMap
