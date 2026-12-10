@@ -439,9 +439,21 @@ class ScanPublisherISpec
         val other = context.copy(serviceName = ServiceName("other-service"))
         val input = request(c = other, rows = Seq(finding.copy(vulnerabilityId = "CVE-2026-0002"), changed))
         admit(input)
-        if field == "summary" then publisher().publish(input).futureValue.left.value shouldBe a[ScannerConflict]
-        else publisher().publish(input).futureValue.isRight shouldBe true
+        publisher().publish(input).futureValue.isRight shouldBe true
     }
+
+    "replace the shared summary across services and preserve it when a later scan supplies blank text" in:
+      publish(request())
+      val other = context.copy(serviceName = ServiceName("other-service"))
+      publish(request(c = other, rows = Seq(finding.copy(summary = "Updated advisory"))))
+
+      current().vulnerabilities.head.summary shouldBe "Updated advisory"
+      current(other).vulnerabilities.head.summary shouldBe "Updated advisory"
+      current().evidence.head.scanner_observation.value.summary shouldBe finding.summary
+
+      publish(request(rows = Seq(finding.copy(summary = "   "))))
+      current().vulnerabilities.head.summary shouldBe "Updated advisory"
+      current(other).vulnerabilities.head.summary shouldBe "Updated advisory"
 
     "allow incompatible fixes retained by another application version of the same service" in:
       publish(request())
